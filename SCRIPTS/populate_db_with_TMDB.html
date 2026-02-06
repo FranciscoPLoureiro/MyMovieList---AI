@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <title>TMDb → Supabase Importer</title>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body style="font-family: sans-serif; padding: 20px;">
+<h2>TMDb → Supabase Movie Importer (5000 Movies)</h2>
+
+<button id="startBtn" style="padding:10px 20px; font-size:16px;">Start Import</button>
+
+<pre id="log" style="margin-top:20px;"></pre>
+
+<script>
+/* ==============================================================
+   CONFIG - SECURITY WARNING
+   ============================================================== 
+   
+   ⚠️ NEVER COMMIT CREDENTIALS TO VERSION CONTROL ⚠️
+   
+   This script requires sensitive API keys. You must provide them
+   manually before running this script:
+   
+   1. Get your TMDB API key from: https://www.themoviedb.org/settings/api
+   2. Get your Supabase credentials from your project dashboard
+   3. Replace the placeholder values below
+   
+   IMPORTANT: The Supabase Service Role Key grants FULL DATABASE ACCESS.
+   Only use it in secure environments. Never expose it in client-side code.
+ ============================================================== */
+
+// TODO: Replace these with your actual credentials before running
+const TMDB_API_KEY = "YOUR_TMDB_API_KEY_HERE";
+const supabaseUrl = "YOUR_SUPABASE_PROJECT_URL_HERE";
+const supabaseKey = "YOUR_SUPABASE_SERVICE_ROLE_KEY_HERE";
+
+// Validate credentials before proceeding
+if (TMDB_API_KEY.includes("YOUR_") || supabaseUrl.includes("YOUR_") || supabaseKey.includes("YOUR_")) {
+  alert("❌ ERROR: Please configure your API credentials in the script before running!");
+  throw new Error("Missing API credentials. See CONFIG section in script.");
+}
+
+// Supabase client
+const db = supabase.createClient(supabaseUrl, supabaseKey);
+
+const TARGET_COUNT = 5000;
+
+
+/* ==============================================================
+   LOGGING
+ ============================================================== */
+function log(msg) {
+  console.log(msg);
+  document.getElementById("log").textContent += msg + "\n";
+}
+
+/* ==============================================================
+   TMDB API HELPERS
+ ============================================================== */
+
+async function fetchPopularPage(page) {
+  const res = await fetch(
+    `https://api.themoviedb.org/3/movie/popular?language=en-US&page=${page}&api_key=${TMDB_API_KEY}`
+  );
+  return res.json();
+}
+
+async function fetchFullMovie(id) {
+  const url = `https://api.themoviedb.org/3/movie/${id}?append_to_response=videos,credits&api_key=${TMDB_API_KEY}`;
+  const res = await fetch(url);
+  return res.json();
+}
+
+/* ==============================================================
+   SUPABASE DB HELPERS
+ ============================================================== */
+
+// Check if movie exists
+async function movieExists(tmdbId) {
+  const { data, error } = await db
+    .from("movies")
+    .select("id")
+    .eq("tmdb_id", tmdbId)
+    .maybeSingle();
+
+  return data ? data.id : null;
+}
+
+async function movieHasGenres(movieId) {
+  const { data, error } = await db
+    .from("movie_genres")
+    .select("genre_id")
+    .eq("movie_id", movieId);
+
+  return data && data.length > 0;
+}
+
+// Insert movie
+async function insertMovie(movie) {
+  const { data, error } = await db
+    .from("movies")
+    .insert(movie)
+    .select()
+    .single();
+
+  if (error) {
+    log("Movie insert error: " + error.message);
+    return null;
+  }
+
+  return data; // contains UUID
+}
+
+// Upsert person (TMDB ID is unique)
+async function upsertPerson(person) {
+  const { data, error } = await db
+    .from("people")
+    .upsert(person, { onConflict: "tmdb_id" })
+    .select()
+    .single();
+
+  if (error) {
+    log("Person upsert error: " + error.message);
+    return null;
+  }
+
+  return data;
+}
+
+// Insert movie_genres
+async function insertMovieGenre(movieId, genreId) {
+  await db.from("movie_genres").upsert({
+    movie_id: movieId,
+    genre_id: genreId
+  });
+}
+
+// Insert movie credit
+async function insertMovieCredit(credit) {
+  await db.from("movie_credits").insert(credit);
+}
+
+/* ==============================================================
+   MAIN IMPORT LOGIC
+ ============================================================== */
+
+async function importMovies() {
+  let importedCount = 0;
+  let page = 1;
+
+  while (importedCount < TARGET_COUNT) {
+    log(`Fetching TMDB popular page ${page}...`);
+    const { results } = await fetchPopularPage(page);
+
+    if (!results || results.length === 0) {
+      log("TMDB returned no more results. Stopping.");
+      break;
+    }
+
+    for (const m of results) {
+      if (importedCount >= TARGET_COUNT) break;
+
+      if (m.adult) {
+        log(`Skipping adult movie: ${m.title}`);
+        continue;
+      }
+
+      const existingMovieId = await movieExists(m.id);
+
+      if (existingMovieId) {
+        const hasGenres = await movieHasGenres(existingMovieId);
+
+        if (hasGenres) {
+          log(`Skipping already imported movie: ${m.title}`);
+          importedCount++;
+          continue;
+        }
+
+        log(`Fetching genres for existing movie: ${m.title}`);
+        const full = await fetchFullMovie(m.id);
+
+        if (full.genres) {
+          for (const g of full.genres) {
+            await insertMovieGenre(existingMovieId, g.id);
+          }
+        }
+
+        log(`Added missing genres for: ${m.title}`);
+        importedCount++;
+        continue;
+      }
+
+      log(`Fetching full details for: ${m.title}`);
+      const full = await fetchFullMovie(m.id);
+
+      let trailerUrl = null;
+      if (full.videos?.results) {
+        const trailer = full.videos.results.find(
+          v => v.type === "Trailer" && v.site === "YouTube"
+        );
+        if (trailer) {
+          trailerUrl = `https://www.youtube.com/watch?v=${trailer.key}`;
+        }
+      }
+
+      const movieData = {
+        tmdb_id: full.id,
+        title: full.title,
+        slug: full.title.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+        release_date: full.release_date || null,
+        poster_url:
+          full.poster_path ? `https://image.tmdb.org/t/p/w500${full.poster_path}` : null,
+        backdrop_url:
+          full.backdrop_path ? `https://image.tmdb.org/t/p/original${full.backdrop_path}` : null,
+        overview: full.overview || null,
+        trailer_url: trailerUrl
+      };
+
+      const movie = await insertMovie(movieData);
+      if (!movie) continue;
+
+      const movieUUID = movie.id;
+
+      if (full.genres) {
+        for (const g of full.genres) {
+          await insertMovieGenre(movieUUID, g.id);
+        }
+      }
+
+      const actors = (full.credits?.cast || []).slice(0, 10);
+      const directors = (full.credits?.crew || []).filter(c => c.job === "Director");
+
+      for (let i = 0; i < actors.length; i++) {
+        const a = actors[i];
+
+        const personRecord = await upsertPerson({
+          tmdb_id: a.id,
+          name: a.name,
+          profile_path: a.profile_path
+            ? `https://image.tmdb.org/t/p/w500${a.profile_path}`
+            : null
+        });
+
+        if (!personRecord) continue;
+
+        await insertMovieCredit({
+          movie_id: movieUUID,
+          person_id: personRecord.id,
+          role: "actor",
+          character_name: a.character,
+          credit_order: i
+        });
+      }
+
+      for (const d of directors) {
+        const personRecord = await upsertPerson({
+          tmdb_id: d.id,
+          name: d.name,
+          profile_path: d.profile_path
+            ? `https://image.tmdb.org/t/p/w500${d.profile_path}`
+            : null
+        });
+
+        if (!personRecord) continue;
+
+        await insertMovieCredit({
+          movie_id: movieUUID,
+          person_id: personRecord.id,
+          role: "director",
+          character_name: null,
+          credit_order: 0
+        });
+      }
+
+      log(`Imported (${importedCount + 1}/${TARGET_COUNT}): ${full.title}`);
+      importedCount++;
+    }
+
+    page++;
+  }
+
+  log("DONE! All movies imported.");
+}
+
+/* ==============================================================
+   START BUTTON
+ ============================================================== */
+
+document.getElementById("startBtn").addEventListener("click", () => {
+  document.getElementById("startBtn").disabled = true;
+  importMovies();
+});
+
+</script>
+</body>
+</html>
